@@ -1,0 +1,2 @@
+﻿FROM qwen35-smart:latest
+PARAMETER num_ctx 8192
