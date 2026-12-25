@@ -2,5 +2,8 @@
   "name": "prepress-autorebuild",
   "version-string": "0.5.0",
   "builtin-baseline": "383f2d8161f32597e5f61ee3685283cefd5d48cd",
-  "dependencies": ["opencv4"]
+  "dependencies": [
+    "opencv4",
+    "tiff"
+  ]
 }
