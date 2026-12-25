@@ -31,12 +31,21 @@ jobs:
           path: build/vcpkg_installed
           key: ${{ runner.os }}-vcpkg-x64-windows-${{ hashFiles('vcpkg.json') }}
 
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          & (Join-Path $env:VCPKG_ROOT "vcpkg.exe") install `
+            --triplet x64-windows `
+            "--x-manifest-root=$env:GITHUB_WORKSPACE" `
+            "--x-install-root=$env:GITHUB_WORKSPACE/build/vcpkg_installed"
+
       - name: Configure x64 Release
         shell: pwsh
         run: |
           cmake -S . -B build -A x64 `
             "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
-            -DVCPKG_TARGET_TRIPLET=x64-windows
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
+            -DVCPKG_MANIFEST_INSTALL=OFF
 
       - name: Build
         shell: pwsh
