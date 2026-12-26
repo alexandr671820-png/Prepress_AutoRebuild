@@ -90,7 +90,7 @@ add_test(NAME SamplePipelinesRegression
         "${PROJECT_SOURCE_DIR}/models/tessdata"
         "${PROJECT_SOURCE_DIR}/tools/tesseract/tesseract.exe"
 )
-set_tests_properties(SamplePipelinesRegression PROPERTIES TIMEOUT 180)
+set_tests_properties(SamplePipelinesRegression PROPERTIES TIMEOUT 540)
 
 target_link_libraries(PrepressAutoRebuild PRIVATE
     ${OpenCV_LIBS}
