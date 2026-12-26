@@ -128,17 +128,36 @@ std::filesystem::path resolveTesseractPath(const OcrOptions& options)
 
 std::wstring quoteArgument(const std::wstring& value)
 {
+    // Follow Windows command-line quoting rules:
+    // backslashes before quotes are doubled, as are trailing backslashes.
     std::wstring quoted = L"\"";
+    size_t backslashCount = 0;
+
     for (const wchar_t character : value)
     {
+        if (character == L'\\')
+        {
+            ++backslashCount;
+            continue;
+        }
+
         if (character == L'"')
-            quoted += L'\\';
-        quoted += character;
+        {
+            quoted.append(backslashCount * 2 + 1, L'\\');
+            quoted += L'"';
+        }
+        else
+        {
+            quoted.append(backslashCount, L'\\');
+            quoted += character;
+        }
+        backslashCount = 0;
     }
+
+    quoted.append(backslashCount * 2, L'\\');
     quoted += L'"';
     return quoted;
 }
-
 bool runTesseractTsv(
     const std::filesystem::path& executable,
     const std::filesystem::path& imagePath,
@@ -303,10 +322,16 @@ bool parseTesseractTsv(const std::string& tsv, OcrPageReport& report)
     std::map<std::tuple<int, int, int>, LineAccumulator> lines;
     std::istringstream input(tsv);
     std::string row;
+    bool headerSeen = false;
     while (std::getline(input, row))
     {
-        if (row.empty() || row.rfind("level\t", 0) == 0)
+        if (row.empty())
             continue;
+        if (row.rfind("level\t", 0) == 0)
+        {
+            headerSeen = true;
+            continue;
+        }
 
         std::vector<std::string> fields;
         size_t start = 0;
@@ -367,7 +392,7 @@ bool parseTesseractTsv(const std::string& tsv, OcrPageReport& report)
         accumulator.line.confidence = accumulator.confidenceTotal / accumulator.wordCount;
         report.lines.push_back(std::move(accumulator.line));
     }
-    return true;
+    return headerSeen;
 }
 }
 
