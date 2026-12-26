@@ -12,6 +12,7 @@
 #include <cmath>
 #include <fstream>
 #include <iomanip>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <sstream>
@@ -146,30 +147,48 @@ bool runTesseractTsv(
     std::string& error
 )
 {
+    wchar_t temporaryDirectory[MAX_PATH] = {};
+    const DWORD tempLength = GetTempPathW(MAX_PATH, temporaryDirectory);
+    if (tempLength == 0 || tempLength >= MAX_PATH)
+    {
+        error = "Could not locate the temporary directory for OCR output.";
+        return false;
+    }
+
+    wchar_t outputName[MAX_PATH] = {};
+    wchar_t errorName[MAX_PATH] = {};
+    if (GetTempFileNameW(temporaryDirectory, L"par", 0, outputName) == 0 ||
+        GetTempFileNameW(temporaryDirectory, L"per", 0, errorName) == 0)
+    {
+        if (outputName[0] != L'\0') DeleteFileW(outputName);
+        if (errorName[0] != L'\0') DeleteFileW(errorName);
+        error = "Could not create temporary OCR output files.";
+        return false;
+    }
+
+    const std::filesystem::path outputPath(outputName);
+    const std::filesystem::path errorPath(errorName);
+
     SECURITY_ATTRIBUTES security{};
     security.nLength = sizeof(security);
     security.bInheritHandle = TRUE;
 
-    HANDLE outputRead = nullptr;
-    HANDLE outputWrite = nullptr;
-    if (!CreatePipe(&outputRead, &outputWrite, &security, 0))
-    {
-        error = "Could not create the OCR output pipe.";
-        return false;
-    }
-    SetHandleInformation(outputRead, HANDLE_FLAG_INHERIT, 0);
-
+    HANDLE outputFile = CreateFileW(outputName, GENERIC_WRITE, FILE_SHARE_READ,
+        &security, OPEN_EXISTING, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    HANDLE errorFile = CreateFileW(errorName, GENERIC_WRITE, FILE_SHARE_READ,
+        &security, OPEN_EXISTING, FILE_ATTRIBUTE_TEMPORARY, nullptr);
     HANDLE nullInput = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
         &security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    HANDLE nullError = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-        &security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (nullInput == INVALID_HANDLE_VALUE || nullError == INVALID_HANDLE_VALUE)
+
+    if (outputFile == INVALID_HANDLE_VALUE || errorFile == INVALID_HANDLE_VALUE ||
+        nullInput == INVALID_HANDLE_VALUE)
     {
+        if (outputFile != INVALID_HANDLE_VALUE) CloseHandle(outputFile);
+        if (errorFile != INVALID_HANDLE_VALUE) CloseHandle(errorFile);
         if (nullInput != INVALID_HANDLE_VALUE) CloseHandle(nullInput);
-        if (nullError != INVALID_HANDLE_VALUE) CloseHandle(nullError);
-        CloseHandle(outputRead);
-        CloseHandle(outputWrite);
-        error = "Could not prepare the OCR process handles.";
+        DeleteFileW(outputName);
+        DeleteFileW(errorName);
+        error = "Could not prepare temporary files for the OCR process.";
         return false;
     }
 
@@ -185,8 +204,8 @@ bool runTesseractTsv(
     startup.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
     startup.wShowWindow = SW_HIDE;
     startup.hStdInput = nullInput;
-    startup.hStdOutput = outputWrite;
-    startup.hStdError = nullError;
+    startup.hStdOutput = outputFile;
+    startup.hStdError = errorFile;
 
     PROCESS_INFORMATION process{};
     const std::filesystem::path workingDirectory = executable.parent_path();
@@ -203,37 +222,75 @@ bool runTesseractTsv(
         &process
     );
 
+    const DWORD createError = created ? ERROR_SUCCESS : GetLastError();
     CloseHandle(nullInput);
-    CloseHandle(nullError);
-    CloseHandle(outputWrite);
+    CloseHandle(outputFile);
+    CloseHandle(errorFile);
+
     if (!created)
     {
-        CloseHandle(outputRead);
-        error = "Could not start the Tesseract executable.";
+        DeleteFileW(outputName);
+        DeleteFileW(errorName);
+        error = "Could not start the Tesseract executable (Windows error " +
+            std::to_string(createError) + ").";
         return false;
     }
 
-    char buffer[8192];
-    DWORD bytesRead = 0;
-    while (ReadFile(outputRead, buffer, sizeof(buffer), &bytesRead, nullptr) && bytesRead > 0)
-        tsv.append(buffer, bytesRead);
-    CloseHandle(outputRead);
+    constexpr DWORD OCR_TIMEOUT_MS = 240000;
+    const DWORD waitResult = WaitForSingleObject(process.hProcess, OCR_TIMEOUT_MS);
+    if (waitResult == WAIT_TIMEOUT || waitResult == WAIT_FAILED)
+    {
+        TerminateProcess(process.hProcess, waitResult == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError());
+        WaitForSingleObject(process.hProcess, INFINITE);
+    }
 
-    WaitForSingleObject(process.hProcess, INFINITE);
     DWORD exitCode = 1;
-    GetExitCodeProcess(process.hProcess, &exitCode);
+    const BOOL exitCodeRead = GetExitCodeProcess(process.hProcess, &exitCode);
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
 
+    {
+        std::ifstream outputStream(outputPath, std::ios::binary);
+        if (outputStream)
+            tsv.assign(std::istreambuf_iterator<char>(outputStream),
+                std::istreambuf_iterator<char>());
+    }
+
+    std::string diagnostic;
+    {
+        std::ifstream errorStream(errorPath, std::ios::binary);
+        if (errorStream)
+            diagnostic.assign(std::istreambuf_iterator<char>(errorStream),
+                std::istreambuf_iterator<char>());
+    }
+    DeleteFileW(outputName);
+    DeleteFileW(errorName);
+
+    if (waitResult == WAIT_TIMEOUT)
+    {
+        error = "Tesseract exceeded the 240-second OCR time limit and was terminated.";
+        if (!diagnostic.empty())
+            error += " Tesseract diagnostic: " + diagnostic;
+        return false;
+    }
+    if (waitResult != WAIT_OBJECT_0 || !exitCodeRead)
+    {
+        error = "Could not reliably determine whether the Tesseract process completed.";
+        if (!diagnostic.empty())
+            error += " Tesseract diagnostic: " + diagnostic;
+        return false;
+    }
     if (exitCode != 0)
     {
-        error = "Tesseract exited with code " + std::to_string(exitCode) +
-            ". Check the language models and OCR language codes.";
+        error = "Tesseract exited with code " + std::to_string(exitCode) + ".";
+        if (!diagnostic.empty())
+            error += " Tesseract diagnostic: " + diagnostic;
+        else
+            error += " Check the language models and OCR language codes.";
         return false;
     }
     return true;
 }
-
 struct LineAccumulator
 {
     OcrTextLine line;
